@@ -1,4 +1,8 @@
 __pycache__/
 venv/
+.venv/
 sessions/
 recordings/
+demo.wav
+*.csv.bak
+*.csv.tmp

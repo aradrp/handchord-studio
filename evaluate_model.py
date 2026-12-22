@@ -2,7 +2,9 @@
 """
 Scientific evaluation of the gesture classifier - useful numbers for a report.
 
-  1) Stratified k-fold cross-validation of SVM / Random Forest / k-NN
+  1) k-fold cross-validation of SVM / Random Forest / k-NN. Each fold is one
+     continuous stretch of recording: neighbouring frames are near-duplicates,
+     so shuffled folds would report far too high an accuracy.
      (augmentation is applied to the training folds only -> no leakage)
   2) Per-class recall and a pooled confusion matrix (models/cv_confusion_matrix.png)
   3) Per-frame latency benchmark of the classification step
@@ -27,18 +29,22 @@ from hand_features import features_from_normalized
 from train_model import build_features, candidate_models, load_dataset, save_confusion
 
 
-def models_for_cv(seed):
-    m = candidate_models(seed, proba=False)
+def models_for_cv(seed, proba=False):
+    m = candidate_models(seed, proba=proba)
     m["knn"] = make_pipeline(StandardScaler(), KNeighborsClassifier(n_neighbors=5))
     return m
+
+
+def time_block_folds(labels, k):
+    # without shuffling, every fold takes one contiguous block of each class
+    return StratifiedKFold(n_splits=k).split(np.zeros(len(labels)), labels)
 
 
 def cross_validate(norms, labels, k=5, n_aug=2, seed=42):
     """Returns {model: {"acc": [per-fold], "y_true": [...], "y_pred": [...]}}."""
     rng = np.random.default_rng(seed)
-    skf = StratifiedKFold(n_splits=k, shuffle=True, random_state=seed)
     results = {n: {"acc": [], "y_true": [], "y_pred": []} for n in models_for_cv(seed)}
-    for tr, te in skf.split(np.zeros(len(labels)), labels):
+    for tr, te in time_block_folds(labels, k):
         X_tr, y_tr = build_features([norms[i] for i in tr], labels[tr], n_aug, rng)
         X_te, y_te = build_features([norms[i] for i in te], labels[te], 0, rng)
         for name, model in models_for_cv(seed).items():
@@ -90,7 +96,7 @@ def main():
     save_confusion(cm, classes, config.MODEL_DIR / "cv_confusion_matrix.png")
 
     X, y = build_features(norms, labels, 0, np.random.default_rng(args.seed))
-    final = candidate_models(args.seed, proba=True)[best].fit(X, y)
+    final = models_for_cv(args.seed, proba=True)[best].fit(X, y)
     ms = latency_benchmark(final, norms)
     print(f"\nClassification latency ({best}): {ms:.3f} ms per hand  ->  up to {1000 / ms:.0f} classifications/s")
     print("(MediaPipe landmark detection is extra; read the FPS shown in app.py for the full pipeline.)")

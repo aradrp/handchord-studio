@@ -10,6 +10,8 @@ Data flow:
 from itertools import combinations
 import numpy as np
 
+import config
+
 TIPS = [4, 8, 12, 16, 20]
 _PAIRS = np.array(list(combinations(range(5), 2)))
 
@@ -77,4 +79,20 @@ def count_fingers(pts):
             count += 1
     if d(4, 17) > d(3, 17) * 1.05:   # thumb
         count += 1
+    return count
+
+
+def count_left_fingers(pts):
+    """
+    Finger count for the left-hand chord quality.
+    Like count_fingers, but a thumb that merely rests beside the hand is ignored:
+    it only counts when its tip is also far from the base of the pinky. Showing
+    three as thumb + index + middle still works.
+    """
+    xy = np.asarray(pts)[:, :2]
+    d = lambda a, b: float(np.linalg.norm(xy[a] - xy[b]))
+    count = count_fingers(pts)
+    thumb_counted = d(4, 17) > d(3, 17) * 1.05
+    if thumb_counted and d(4, 17) <= config.LEFT_THUMB_OPEN * d(5, 17):
+        count -= 1
     return count

@@ -3,7 +3,8 @@
 Train the gesture classifier on the collected dataset.
 
 Steps:
-  1) Stratified train/test split (BEFORE augmentation, to avoid data leakage)
+  1) Hold out the last part of each gesture's recording (BEFORE augmentation).
+     Consecutive frames are near-duplicates, so a shuffled split would leak.
   2) Augmentation on the training set only
   3) Train an SVM and a Random Forest and compare them on the test set
   4) Retrain the best model on all data and save it
@@ -17,7 +18,6 @@ import numpy as np
 from sklearn.base import clone
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import classification_report, confusion_matrix
-from sklearn.model_selection import train_test_split
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
@@ -56,10 +56,18 @@ def candidate_models(seed, proba=True):
     }
 
 
+def time_block_split(labels, test_size):
+    """Hold out the most recently recorded part of every gesture."""
+    test = np.zeros(len(labels), dtype=bool)
+    for lab in set(labels):
+        idx = np.flatnonzero(labels == lab)
+        test[idx[-max(1, round(len(idx) * test_size)):]] = True
+    return np.flatnonzero(~test), np.flatnonzero(test)
+
+
 def train(norms, labels, n_aug=4, test_size=0.2, seed=42, verbose=True):
     rng = np.random.default_rng(seed)
-    idx = np.arange(len(labels))
-    tr, te = train_test_split(idx, test_size=test_size, stratify=labels, random_state=seed)
+    tr, te = time_block_split(labels, test_size)
 
     X_tr, y_tr = build_features([norms[i] for i in tr], labels[tr], n_aug, rng)
     X_te, y_te = build_features([norms[i] for i in te], labels[te], 0, rng)

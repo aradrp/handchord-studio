@@ -9,6 +9,7 @@ from hand_features import count_fingers, normalize_landmarks, features_from_norm
 class RuleClassifier:
     """Needs no training: it simply counts the extended fingers."""
     name = "rule-based (finger counting)"
+    classes = config.RULE_LABELS
 
     def predict(self, pts):
         n = count_fingers(pts)

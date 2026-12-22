@@ -62,7 +62,7 @@ def main():
     silent = s.render(512)
     assert np.abs(silent).max() == 0
     s.set_chord(build_chord(0).notes)
-    sig = np.concatenate([s.render(512) for _ in range(40)])
+    sig = np.concatenate([s.render(512)[:, 0] for _ in range(40)])
     assert 0.05 < np.abs(sig).max() <= 1.0
     assert np.abs(np.diff(sig)).max() < 0.5, "sudden jump (click) in the audio"
     s.set_chord([])
@@ -112,7 +112,7 @@ def main():
     from effects import EffectsChain
     fx = EffectsChain()
     fx.reverb_on = True
-    imp = np.zeros(44100 * 3)
+    imp = np.zeros((44100 * 3, 2))                       # stereo
     imp[0] = 1.0
     outs = np.concatenate([fx.process(imp[i:i + 1000]) for i in range(0, len(imp), 1000)])
     e_early = np.sum(outs[2000:12000] ** 2)
@@ -120,9 +120,9 @@ def main():
     assert np.isfinite(outs).all() and e_early > 0 and e_late < 0.2 * e_early, (e_early, e_late)
     fx2 = EffectsChain()
     fx2.cutoff_now = fx2.cutoff_target = 800.0
-    noise = np.random.default_rng(0).normal(0, 1, 44100)
+    noise = np.random.default_rng(0).normal(0, 1, (44100, 2))
     y = np.concatenate([fx2.process(noise[i:i + 512]) for i in range(0, 44100 - 512, 512)])
-    spec = np.abs(np.fft.rfft(y))
+    spec = np.abs(np.fft.rfft(y[:, 0]))
     freqs = np.fft.rfftfreq(len(y), 1 / 44100)
     assert spec[freqs > 6000].mean() < 0.05 * spec[freqs < 400].mean()
     print("OK  effects (reverb tail decays, low-pass filters, any block size)")
@@ -133,7 +133,7 @@ def main():
     eng.set_bpm(120)
     eng.backing.drums_on = True
     eng.backing.groove = "disco"
-    audio = np.concatenate([eng.render(441) for _ in range(200)])          # 2 s
+    audio = np.concatenate([eng.render(441)[:, 0] for _ in range(200)])          # 2 s
     beat = 22050                                                           # 0.5 s per beat at 120 bpm
     for b in range(4):
         w = audio[b * beat:b * beat + 3000]
@@ -141,7 +141,7 @@ def main():
     eng2 = AudioEngine()
     eng2.backing.bass_on = True
     eng2.set_chord(build_chord(4).notes)                                   # G -> bass note G2
-    bass = np.concatenate([eng2.render(512) for _ in range(120)])
+    bass = np.concatenate([eng2.render(512)[:, 0] for _ in range(120)])
     eng2.synth.set_chord([])
     f0 = np.fft.rfftfreq(len(bass), 1 / 44100)[np.argmax(np.abs(np.fft.rfft(bass)[:2000]))]
     assert abs(f0 - 98.0) < 3.0, f0                                       # G2 = 98 Hz
