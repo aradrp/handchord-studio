@@ -11,6 +11,8 @@ Keys:
   d drums           b bass            g groove           v reverb
   p progression mode                  n next progression
   r record WAV      s save session (CSV + MIDI)
+  l beat sync: chords change on the beat while drums or bass play
+  c smooth chords   f drum fills        w stereo/mono      h help
 """
 import argparse
 import datetime
@@ -25,12 +27,24 @@ import config
 from classifiers import load_classifier
 from dynamic_gestures import SwipeDetector
 from engine import AudioEngine
-from hand_features import count_fingers, landmarks_to_array
+from hand_features import count_left_fingers, landmarks_to_array
 from midi_out import MidiOut
-from music import CIRCLE_OF_FIFTHS, NOTE_NAMES, build_chord, midi_name
+from music import CIRCLE_OF_FIFTHS, build_chord, voice_lead
 from progressions import ProgressionPlayer
 from session import SessionLog
-from visuals import draw_beat, draw_piano, draw_progression_bar
+from visuals import LEFT_HAND, RIGHT_HAND, Hud
+
+
+WINDOW = "HandChord Studio"
+MIN_HUD_WIDTH = 960        # the on-screen text needs this much room
+
+
+def window_closed(name):
+    """True after the user closed the window with its X button."""
+    try:
+        return cv2.getWindowProperty(name, cv2.WND_PROP_VISIBLE) < 1
+    except cv2.error:
+        return True
 
 
 class Stabilizer:
@@ -65,12 +79,16 @@ class HandChordApp:
 
         self.key_idx, self.mode, self.octave = 0, "major", 0
         self.sounding = None          # (degree, quality, tonic, mode, octave) or None
-        self.chord = None
+        self.chord = None             # the chord you hear
+        self.queued = None            # beat sync: the chord that starts on the next beat
+        self.smooth = False           # smooth chords: use the inversion closest to the last chord
+        self._last_notes = None
         self.history = deque(maxlen=8)
         self.gesture, self.conf, self.quality = None, 0.0, "triad"
         self.volume, self.fps = 0.8, 0.0
         self.rec_path = None
         self._toast, self._toast_until = "", 0.0
+        self.hud = Hud()
         self._last_t = 0.0
 
     # ------------------------------------------------------------------
@@ -80,6 +98,10 @@ class HandChordApp:
 
     def toast(self, text, seconds=1.6):
         self._toast, self._toast_until = text, time.perf_counter() + seconds
+
+    @property
+    def toast_text(self):
+        return self._toast if time.perf_counter() < self._toast_until else ""
 
     def _detect(self, res):
         right = left = None
@@ -98,6 +120,7 @@ class HandChordApp:
     def _update_state(self, right, left, now=None):
         now = time.perf_counter() if now is None else now
         self._last_t = now
+        self._start_queued_chord(now)
 
         # --- right hand: gesture, volume, swipe ---
         swipe = None
@@ -119,7 +142,7 @@ class HandChordApp:
             self.toast(f"swipe {swipe}")
 
         # --- left hand: quality (fingers) and brightness (height) ---
-        n = count_fingers(left[0]) if left is not None else 0
+        n = count_left_fingers(left[0]) if left is not None else 0
         q = self.stab_quality.update(n)
         left_quality = config.QUALITY_BY_LEFT_FINGERS.get(q, "triad")
         if left_quality != "triad":
@@ -149,78 +172,50 @@ class HandChordApp:
         if new != self.sounding:
             self.sounding = new
             if new is None:
-                self.chord = None
+                self.chord = self.queued = None
                 self.engine.set_chord([])
                 self.midi.all_off()
+                self.log.log(now, None)
             else:
-                self.chord = build_chord(new[0], new[2], new[3], new[1], new[4])
-                self.engine.set_chord(self.chord.notes)
-                self.midi.set_notes(self.chord.notes, int(40 + 87 * self.volume))
-                if not self.history or self.history[-1] != self.chord.name:
-                    self.history.append(self.chord.name)
-            self.log.log(now, self.chord)
+                self.queued = build_chord(new[0], new[2], new[3], new[1], new[4])
+                if self.smooth:
+                    self.queued = voice_lead(self.queued, self._last_notes, self.octave)
+                self.engine.set_chord(self.queued.notes)
+                self._start_queued_chord(now)
+
+    def _start_queued_chord(self, now):
+        """Show, log and send the queued chord as soon as the audio engine plays it."""
+        if self.queued is None or self.engine.chord_pending:
+            return
+        self.chord, self.queued = self.queued, None
+        self._last_notes = self.chord.notes
+        self.midi.set_notes(self.chord.notes, int(40 + 87 * self.volume))
+        if not self.history or self.history[-1] != self.chord.name:
+            self.history.append(self.chord.name)
+        self.log.log(now, self.chord)
 
     # ------------------------------------------------------------------
-    def _progression_names(self):
+    def progression_names(self):
         p = self.prog.progression
         return [build_chord(d, self.tonic, self.mode, p.quality or "triad").name for d in p.degrees]
 
     def _draw(self, frame):
-        h, w = frame.shape[:2]
-        ov = frame.copy()
-        cv2.rectangle(ov, (0, 0), (w, 178), (0, 0, 0), -1)
-        cv2.rectangle(ov, (0, h - 40), (w, h), (0, 0, 0), -1)
-        cv2.addWeighted(ov, 0.55, frame, 0.45, 0, frame)
-        font = cv2.FONT_HERSHEY_SIMPLEX
+        self.hud.draw(frame, self)
 
-        name = self.chord.name if self.chord else "rest"
-        cv2.putText(frame, name, (20, 85), font, 2.4, (0, 255, 120) if self.chord else (150, 150, 150), 5)
-        g = self.gesture if self.gesture else "no hand"
-        cv2.putText(frame, f"gesture: {g} ({self.conf:.0%})   quality: {self.quality}",
-                    (20, 118), font, 0.65, (255, 255, 255), 2)
-        if self.chord:
-            notes = " ".join(midi_name(n) for n in self.chord.notes)
-            cv2.putText(frame, notes, (20, 142), font, 0.55, (200, 200, 120), 1)
-
-        band = self.engine.backing
-        fx = self.engine.fx
-        info = [
-            f"Key: {NOTE_NAMES[self.tonic]} {self.mode}   Oct: {self.octave:+d}",
-            f"Timbre: {self.synth.timbre}   Tempo: {self.engine.bpm}",
-            f"Arp: {'ON' if self.synth.arp else 'off'}   Mode: {'PROGRESSION' if self.prog_mode else 'free'}",
-            f"Drums: {'ON' if band.drums_on else 'off'}  Bass: {'ON' if band.bass_on else 'off'}  [{band.groove}]",
-            f"Reverb: {'ON' if fx.reverb_on else 'off'}   Filter: {fx.cutoff_now / 1000:.1f} kHz",
-            f"MIDI: {self.midi.label}",
-            f"FPS: {self.fps:.0f}" + ("   [REC]" if self.engine.recording else ""),
-        ]
-        for i, t in enumerate(info):
-            col = (0, 0, 255) if "[REC]" in t else (255, 255, 255)
-            cv2.putText(frame, t, (w - 400, 26 + 22 * i), font, 0.5, col, 1)
-
-        # volume bar
-        bar_h = int(120 * self.volume)
-        cv2.rectangle(frame, (w - 40, 195), (w - 20, 315), (90, 90, 90), 1)
-        cv2.rectangle(frame, (w - 40, 315 - bar_h), (w - 20, 315), (0, 220, 120), -1)
-
-        if self.prog_mode:
-            names = self._progression_names()
-            draw_progression_bar(frame, names, self.prog.pos, 20, 205,
-                                 box_w=68 if len(names) > 8 else 74,
-                                 title=self.prog.progression.name + "   (swipe to move)")
-
-        # piano + beat + history
-        active = self.chord.notes if self.chord else []
-        draw_piano(frame, active, 20, h - 112, min(w - 60, 640), 62)
-        draw_beat(frame, self.engine.beat, w - 120, h - 80)
-        hist = "  ".join(self.history) if self.history else "-"
-        cv2.putText(frame, f"history: {hist}", (15, h - 14), font, 0.6, (255, 255, 255), 1)
-
-        if self._toast and time.perf_counter() < self._toast_until:
-            size = cv2.getTextSize(self._toast, font, 1.0, 2)[0]
-            cv2.putText(frame, self._toast, ((w - size[0]) // 2, h // 2), font, 1.0, (0, 255, 255), 2)
+    def _on_mouse(self, event, x, y, flags, param):
+        """The entries at the bottom of the window can be clicked instead of using the keyboard."""
+        if event != cv2.EVENT_LBUTTONDOWN:
+            return
+        if self.hud.help:
+            self.hud.help = False
+            return
+        key = self.hud.key_at(x, y)
+        if key:
+            self._handle_key(ord(key))
 
     def _handle_key(self, key):
         eng, band = self.engine, self.engine.backing
+        key = ord(chr(key).lower())       # keys also work with Caps Lock on
         if key == ord("k"):
             self.key_idx += 1
         elif key == ord("m"):
@@ -244,6 +239,29 @@ class HandChordApp:
         elif key == ord("g"):
             band.cycle_groove()
             self.toast(f"groove: {band.groove}")
+        elif key == ord("l"):
+            if self.args.no_audio:
+                self.toast("beat sync needs sound (not --no-audio)")
+            else:
+                eng.beat_sync = not eng.beat_sync
+                if not eng.beat_sync:
+                    self.toast("beat sync OFF")
+                elif band.drums_on or band.bass_on:
+                    self.toast("beat sync ON")
+                else:
+                    self.toast("beat sync ON: start drums (d) or bass (b)")
+        elif key == ord("h"):
+            self.hud.help = not self.hud.help
+        elif key == ord("c"):
+            self.smooth = not self.smooth
+            self.toast("smooth chords ON" if self.smooth else "smooth chords OFF")
+        elif key == ord("f"):
+            band.fills = not band.fills
+            self.toast("drum fills OFF" if not band.fills else
+                       "drum fills ON" if band.drums_on else "drum fills ON: start drums (d)")
+        elif key == ord("w"):
+            eng.stereo = not eng.stereo
+            self.toast("stereo" if eng.stereo else "mono")
         elif key == ord("v"):
             eng.fx.toggle_reverb()
         elif key == ord("p"):
@@ -260,6 +278,8 @@ class HandChordApp:
                 if eng.stop_recording(self.rec_path):
                     print(f"Recording saved: {self.rec_path}")
                     self.toast("recording saved")
+            elif self.args.no_audio:
+                self.toast("recording needs sound (not --no-audio)")
             else:
                 config.REC_DIR.mkdir(exist_ok=True)
                 stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -288,19 +308,24 @@ class HandChordApp:
         if not cap.isOpened():
             raise SystemExit("Could not open the camera; try a different --camera index.")
 
-        stream = None
-        if not self.args.no_audio:
-            import sounddevice as sd
-            stream = sd.OutputStream(samplerate=config.SAMPLE_RATE, channels=1,
-                                     blocksize=config.BLOCK_SIZE, dtype="float32",
-                                     callback=self.engine.callback)
-            stream.start()
-
         hands = mp.solutions.hands.Hands(max_num_hands=2, min_detection_confidence=0.6,
                                          min_tracking_confidence=0.5)
         drawer = mp.solutions.drawing_utils
-        t_prev = time.perf_counter()
+        styles = [(drawer.DrawingSpec(color=c, thickness=-1, circle_radius=4),
+                   drawer.DrawingSpec(color=c, thickness=2)) for c in (RIGHT_HAND, LEFT_HAND)]
+        cv2.namedWindow(WINDOW)
+        cv2.setMouseCallback(WINDOW, self._on_mouse)
+        self.toast("Press H for help", 6)
+        stream = None
         try:
+            if not self.args.no_audio:
+                import sounddevice as sd
+                channels = min(2, sd.query_devices(kind="output")["max_output_channels"])
+                stream = sd.OutputStream(samplerate=config.SAMPLE_RATE, channels=channels,
+                                         blocksize=config.BLOCK_SIZE, dtype="float32",
+                                         callback=self.engine.callback)
+                stream.start()
+            t_prev = time.perf_counter()
             while True:
                 ok, frame = cap.read()
                 if not ok:
@@ -308,33 +333,40 @@ class HandChordApp:
                 frame = cv2.flip(frame, 1)    # mirrored -> Left/Right labels are correct
                 res = hands.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
                 right, left = self._detect(res)
-                for hand in (right, left):
+                for hand, style in zip((right, left), styles):
                     if hand is not None:
-                        drawer.draw_landmarks(frame, hand[1], mp.solutions.hands.HAND_CONNECTIONS)
+                        drawer.draw_landmarks(frame, hand[1], mp.solutions.hands.HAND_CONNECTIONS, *style)
 
                 now = time.perf_counter()
                 self._update_state(right, left, now)
                 self.fps = 0.9 * self.fps + 0.1 / max(now - t_prev, 1e-6)
                 t_prev = now
 
+                h, w = frame.shape[:2]
+                if w < MIN_HUD_WIDTH:         # the camera may ignore the requested size
+                    frame = cv2.resize(frame, (MIN_HUD_WIDTH, round(h * MIN_HUD_WIDTH / w)))
                 self._draw(frame)
-                cv2.imshow("HandChord Studio", frame)
+                cv2.imshow(WINDOW, frame)
                 key = cv2.waitKey(1) & 0xFF
-                if key == ord("q"):
+                if key in (ord("q"), ord("Q")) or window_closed(WINDOW):
                     break
                 self._handle_key(key)
         finally:
-            if self.engine.recording and self.rec_path:
-                self.engine.stop_recording(self.rec_path)
-                print(f"Recording saved: {self.rec_path}")
-            if len(self.log):
-                self._save_session()
             if stream:
                 stream.stop()
                 stream.close()
             self.midi.close()
+            hands.close()
             cap.release()
             cv2.destroyAllWindows()
+            if self.engine.recording:
+                try:
+                    if self.engine.stop_recording(self.rec_path):
+                        print(f"Recording saved: {self.rec_path}")
+                except OSError as e:
+                    print(f"[!] Could not save the recording: {e}")
+            if len(self.log):
+                self._save_session()
 
 
 def parse_args():

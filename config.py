@@ -34,6 +34,9 @@ RULE_LABELS = ["fist", "one", "two", "three", "four", "open"]
 
 # Left hand: number of extended fingers -> chord quality
 QUALITY_BY_LEFT_FINGERS = {0: "triad", 1: "7th", 2: "sus2", 3: "sus4"}
+# The left thumb counts as a finger when its tip is at least this many palm widths away
+# from the base of the pinky. Higher = a relaxed thumb is ignored more readily.
+LEFT_THUMB_OPEN = 1.4
 
 # ---------------------------------------------------------------------------
 # Audio
@@ -41,6 +44,8 @@ QUALITY_BY_LEFT_FINGERS = {0: "triad", 1: "7th", 2: "sus2", 3: "sus4"}
 SAMPLE_RATE = 44100
 BLOCK_SIZE = 512
 DEFAULT_BPM = 110
+CHORD_GRID_BEATS = 1      # beat sync (key l): new chords start on every beat; 2 = half bar, 4 = bar
+FILL_EVERY_BARS = 4       # drum fills (key f): one at the end of every 4 bars
 
 # ---------------------------------------------------------------------------
 # Detection and stabilization

@@ -28,6 +28,14 @@ GROOVES = {
 }
 
 
+# drum fills: hits for the last half of the bar, as {step: drum}; used in turn
+FILLS = [
+    {8: "snare", 10: "snare", 12: "tom_hi", 13: "tom_hi", 14: "tom_mid", 15: "tom_low"},
+    {8: "tom_hi", 9: "tom_hi", 10: "tom_mid", 11: "tom_mid", 12: "tom_low", 13: "tom_low", 14: "snare", 15: "snare"},
+    {8: "kick", 11: "snare", 12: "snare", 13: "snare", 14: "tom_mid", 15: "tom_low"},
+]
+
+
 def _make_drums(sr):
     rng = np.random.default_rng(7)
     t = np.arange(int(0.30 * sr)) / sr
@@ -43,12 +51,24 @@ def _make_drums(sr):
     return kick * 0.9, snare * 0.6, hat * 0.30
 
 
+def _make_fill_drums(sr):
+    drums = {}
+    t = np.arange(int(0.28 * sr)) / sr
+    for name, f in (("tom_hi", 190), ("tom_mid", 140), ("tom_low", 98)):
+        freq = f * (1 + 0.6 * np.exp(-t * 30))
+        drums[name] = 0.7 * np.sin(2 * np.pi * np.cumsum(freq) / sr) * np.exp(-t * 12)
+    t = np.arange(int(0.8 * sr)) / sr
+    noise = np.diff(np.random.default_rng(11).normal(0, 1, len(t) + 1))
+    drums["crash"] = 0.28 * noise * np.exp(-t * 6)
+    return drums
+
+
 class BackingBand:
     def __init__(self, sr=config.SAMPLE_RATE):
         self.sr = sr
-        self.bpm = config.DEFAULT_BPM
         self.drums_on = False
         self.bass_on = False
+        self.fills = False         # a drum fill at the end of every FILL_EVERY_BARS bars
         self.groove = "rock"
         self.level = 0.5
         self._lock = threading.Lock()
@@ -56,6 +76,7 @@ class BackingBand:
         self._active = []          # [array, read index] of hits still ringing
         self._cache = {}
         self._kick, self._snare, self._hat = _make_drums(sr)
+        self._fill_drums = _make_fill_drums(sr)
 
     # --- control (main thread) -------------------------------------------------
     def set_chord(self, notes):
@@ -65,6 +86,16 @@ class BackingBand:
     def cycle_groove(self):
         names = list(GROOVES)
         self.groove = names[(names.index(self.groove) + 1) % len(names)]
+
+    def _fill_hits(self, k):
+        """Drums to play at 16th note `k` because of a fill; None = play the groove."""
+        bar, step = divmod(k, STEPS)
+        every = config.FILL_EVERY_BARS
+        if self.fills and bar % every == every - 1 and step >= STEPS // 2:
+            name = FILLS[bar // every % len(FILLS)].get(step)
+            drums = {"kick": self._kick, "snare": self._snare, **self._fill_drums}
+            return [drums[name]] if name else []
+        return None
 
     # --- synthesis -------------------------------------------------------------
     def _bass_note(self, midi, length):
@@ -79,7 +110,8 @@ class BackingBand:
         return self._cache[key]
 
     # --- audio thread ----------------------------------------------------------
-    def render(self, frames, pos):
+    def render(self, frames, start, end):
+        """Render one block that spans the beats [start, end) of the shared clock."""
         with self._lock:
             bass_root = self._bass_root
         out = np.zeros(frames)
@@ -94,16 +126,20 @@ class BackingBand:
         self._active = still
 
         if not (self.drums_on or self.bass_on):
-            return out
+            return out * self.level
 
         groove = GROOVES[self.groove]
-        step_len = self.sr * 60.0 / self.bpm / 4.0
-        k = math.ceil(pos / step_len)
-        while k * step_len < pos + frames:
-            off = min(frames - 1, max(0, int(round(k * step_len - pos))))
+        step_len = frames / ((end - start) * 4)            # samples per 16th note
+        for k in range(math.ceil(start * 4), math.ceil(end * 4)):
+            off = min(frames - 1, int(round((k - start * 4) * step_len)))
             step = k % STEPS
             hits = []
-            if self.drums_on:
+            fill = self._fill_hits(k) if self.drums_on else None
+            if fill is not None:
+                hits += fill
+            elif self.drums_on:
+                if self.fills and k > 0 and k % (STEPS * config.FILL_EVERY_BARS) == 0:
+                    hits.append(self._fill_drums["crash"])
                 if step in groove["kick"]:
                     hits.append(self._kick)
                 if step in groove["snare"]:
@@ -119,5 +155,4 @@ class BackingBand:
                 out[off:off + n] += arr[:n]
                 if n < len(arr):
                     self._active.append([arr, n])
-            k += 1
         return out * self.level
